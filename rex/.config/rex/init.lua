@@ -155,6 +155,41 @@ rex.action{
 }
 rex.bind("ctrl+a>f", "session_picker")
 
+-- LazyGit in an 80% popup, as tmux.conf's `bind g` and herdr's prefix+g. The
+-- floating layer closes itself when lazygit exits.
+local function pane_dir(block_id)
+  local pwd = rex.block.call("com.superlogical.terminal", "pwd", { block_id = block_id })
+  local url = pwd and pwd.pwd
+  if url and url ~= "" then
+    local path = url:gsub("^file://[^/]*", ""):gsub("%%(%x%x)", function(h)
+      return string.char(tonumber(h, 16))
+    end)
+    return path
+  end
+  local proc = rex.block.call("com.superlogical.terminal", "process", { block_id = block_id })
+  return proc and proc.foreground and proc.foreground.cwd or ""
+end
+
+rex.action{
+  name = "lazygit_popup",
+  title = "LazyGit",
+  run = function(ctx)
+    local _, err = rex.call("session.new_layer", {
+      session_id = ctx.session_id,
+      bounds = { 0.1, 0.1, 0.8, 0.8 },
+      focus = true,
+      layout = rex.layout.block{
+        flavor = "com.superlogical.terminal.shell",
+        label = "lazygit",
+        -- lazygit is on the PATH that ~/.zshrc sets, which only interactive shells read.
+        options = { cwd = pane_dir(ctx.block_id), command = { "lazygit" }, interactive = true },
+      },
+    })
+    if err then error(err, 0) end
+  end,
+}
+rex.bind("ctrl+a>g", "lazygit_popup")
+
 -- Fonts and themes are Rex app settings, not init.lua settings. Run this from
 -- the command palette to match kitty (kitty.conf font, kitty-themes vague.conf).
 rex.action{
