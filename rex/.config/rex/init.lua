@@ -170,6 +170,21 @@ local function pane_dir(block_id)
   return proc and proc.foreground and proc.foreground.cwd or ""
 end
 
+-- The bin dir of nvm's default Node, so Node-based git hooks run in lazygit.
+-- Handles a default alias that names a version, such as 24.22.1 or v24.22.1.
+local function nvm_default_bin()
+  local nvm_dir = os.getenv("NVM_DIR") or (os.getenv("HOME") .. "/.nvm")
+  local f = io.open(nvm_dir .. "/alias/default")
+  if f == nil then return nil end
+  local version = (f:read("*l") or ""):gsub("%s+", ""):gsub("^v", "")
+  f:close()
+  local bin = nvm_dir .. "/versions/node/v" .. version .. "/bin"
+  local node = io.open(bin .. "/node")
+  if node == nil then return nil end
+  node:close()
+  return bin
+end
+
 rex.action{
   name = "lazygit_popup",
   title = "LazyGit",
@@ -181,8 +196,18 @@ rex.action{
       layout = rex.layout.block{
         flavor = "com.superlogical.terminal.shell",
         label = "lazygit",
-        -- lazygit is on the PATH that ~/.zshrc sets, which only interactive shells read.
-        options = { cwd = pane_dir(ctx.block_id), command = { "lazygit" }, interactive = true },
+        -- lazygit, nvim and node are on the PATH that ~/.zshrc sets, but an
+        -- interactive shell spends ~1.5 s in nvm and compinit. A login shell
+        -- (~20 ms) still sets EDITOR, and path_prepend supplies those dirs.
+        options = {
+          cwd = pane_dir(ctx.block_id),
+          command = { "lazygit" },
+          path_prepend = {
+            os.getenv("HOME") .. "/.nix-profile/bin",
+            "/nix/var/nix/profiles/default/bin",
+            nvm_default_bin(),
+          },
+        },
       },
     })
     if err then error(err, 0) end
