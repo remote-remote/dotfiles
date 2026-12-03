@@ -39,6 +39,7 @@
       redis
       ripgrep
       sc-im
+      shellcheck
       sqlc
       stow
       tree-sitter

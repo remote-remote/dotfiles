@@ -105,6 +105,25 @@ local function tilde(path)
   return path
 end
 
+-- The sidebar's dot, for the picker: true if any pane in the session has a
+-- program (such as Claude Code) reporting itself blocked on the user via OSC 7501.
+-- Reading another session's blocks needs this connection attached to it.
+local function session_waiting(session_id, attached)
+  if not attached then rex.call("session.attach", { session_id = session_id }) end
+  local waiting = false
+  local list = rex.call("session.list_blocks", { session_id = session_id })
+  for _, b in ipairs(list and list.blocks or {}) do
+    local st = rex.call("block.method", {
+      session_id = session_id, block_id = b.block_id, method = "program_status", args = {},
+    })
+    for _, r in ipairs(st and st.records or {}) do
+      if r.state == "blocked" then waiting = true end
+    end
+  end
+  if not attached then rex.call("session.detach", { session_id = session_id }) end
+  return waiting
+end
+
 rex.action{
   name = "session_picker",
   title = "Pick Session or Project…",
@@ -115,11 +134,16 @@ rex.action{
     local items, live = {}, {}
     for _, s in ipairs(list.sessions) do
       live[s.label] = true
+      local current = s.session_id == ctx.session_id
+      local detail = current and "current" or nil
+      if session_waiting(s.session_id, current) then
+        detail = detail and ("● " .. detail) or "●"
+      end
       items[#items + 1] = {
         id = "s:" .. s.session_id,
         title = s.label,
         icon = "terminal",
-        detail = s.session_id == ctx.session_id and "current" or nil,
+        detail = detail,
       }
     end
 
