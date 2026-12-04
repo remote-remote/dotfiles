@@ -26,6 +26,7 @@
       modules = [
         ./home-manager/home.nix
         ./home-manager/zsh.nix
+        ./home-manager/bash.nix
         ./home-manager/multiplexer.nix
       ];
     };
