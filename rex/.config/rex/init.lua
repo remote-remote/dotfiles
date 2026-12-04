@@ -107,11 +107,19 @@ end
 
 -- The sidebar's dot, for the picker: true if any pane in the session has a
 -- program (such as Claude Code) reporting itself blocked on the user via OSC 7501.
--- Reading another session's blocks needs this connection attached to it.
-local function session_waiting(session_id, attached)
-  if not attached then rex.call("session.attach", { session_id = session_id }) end
-  local waiting = false
+-- Reading another session's blocks needs this connection attached to it. The
+-- connection is the app's own, which stays attached to sessions it has shown, so
+-- detach only from a session this function attached; detaching one the app holds
+-- breaks switching back to it ("stream is not attached to session").
+local function session_waiting(session_id)
+  local attached = false
   local list = rex.call("session.list_blocks", { session_id = session_id })
+  if list == nil then
+    rex.call("session.attach", { session_id = session_id })
+    attached = true
+    list = rex.call("session.list_blocks", { session_id = session_id })
+  end
+  local waiting = false
   for _, b in ipairs(list and list.blocks or {}) do
     local st = rex.call("block.method", {
       session_id = session_id, block_id = b.block_id, method = "program_status", args = {},
@@ -120,7 +128,7 @@ local function session_waiting(session_id, attached)
       if r.state == "blocked" then waiting = true end
     end
   end
-  if not attached then rex.call("session.detach", { session_id = session_id }) end
+  if attached then rex.call("session.detach", { session_id = session_id }) end
   return waiting
 end
 
@@ -136,7 +144,7 @@ rex.action{
       live[s.label] = true
       local current = s.session_id == ctx.session_id
       local detail = current and "current" or nil
-      if session_waiting(s.session_id, current) then
+      if session_waiting(s.session_id) then
         detail = detail and ("● " .. detail) or "●"
       end
       items[#items + 1] = {
