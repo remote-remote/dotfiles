@@ -42,6 +42,7 @@
       shellcheck
       sqlc
       stow
+      tailscale
       tree-sitter
       typescript-language-server
       uv
