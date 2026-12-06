@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Explain why lines exist: blame them, then show the PR that landed each commit.
+
+Usage: git why <file>:<line> | <file>:<start>-<end> [--prev [N]] [--full | --json | --web]
+
+Blame ignores whitespace and follows moved or copied code. When blame lands on
+a merge commit, the merge only resolved a conflict on that line, so the line is
+traced into whichever parent has it. If neither parent has it, the merge wrote
+it and is reported as such.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+ZERO = "0" * 40
+HEADER = re.compile(r"^([0-9a-f]{40}) (\d+) (\d+)(?: \d+)?$")
+EXCERPT_LINES = 8
+MAX_HOPS = 50
+GIT_PR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "git-pr")
+
+
+class Failure(Exception):
+    pass
+
+
+def git(*args, check=True):
+    proc = subprocess.run(("git",) + args, capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        raise Failure(proc.stderr.strip() or f"git {args[0]} failed")
+    return proc.stdout
+
+
+def parse_target(target):
+    path, sep, spec = target.rpartition(":")
+    match = re.fullmatch(r"(\d+)(?:[-,](\d+))?", spec)
+    if not sep or not path or not match:
+        raise Failure(f"expected <file>:<line> or <file>:<start>-<end>, got {target!r}")
+    start = int(match.group(1))
+    end = int(match.group(2) or start)
+    if start < 1 or end < start:
+        raise Failure(f"bad line range in {target!r}")
+    return path, start, end
+
+
+def blame(path, start, end, rev=None):
+    """Blame lines start..end of path at rev (the working tree when rev is None)."""
+    args = ["blame", "--porcelain", "-w", "-C", "-C", "-C", "-L", f"{start},{end}"]
+    if rev:
+        args.append(rev)
+    out = git(*args, "--", path)
+
+    entries, filenames, previous, entry = [], {}, {}, None
+    for line in out.splitlines():
+        if entry is None:
+            match = HEADER.match(line)
+            if match:
+                entry = {"sha": match.group(1), "orig_line": int(match.group(2)),
+                         "final_line": int(match.group(3)), "notes": []}
+        elif line.startswith("\t"):
+            entry["text"] = line[1:]
+            entry.setdefault("filename", filenames.get(entry["sha"], path))
+            entry["previous"] = previous.get(entry["sha"])
+            entries.append(entry)
+            entry = None
+        elif line.startswith("filename "):
+            entry["filename"] = filenames[entry["sha"]] = line[len("filename "):]
+        elif line.startswith("previous "):
+            _, parent, name = line.split(" ", 2)
+            previous[entry["sha"]] = {"sha": parent, "filename": name}
+    return entries
+
+
+def parents(sha):
+    return git("rev-list", "--parents", "-n", "1", sha).split()[1:]
+
+
+def subject(sha):
+    return git("log", "-1", "--format=%s", sha).strip()
+
+
+def file_lines(rev, path):
+    proc = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True, text=True)
+    return proc.stdout.splitlines() if proc.returncode == 0 else None
+
+
+def normalize(text):
+    return " ".join(text.split())
+
+
+def reblame_one(entry, rev, line, path=None):
+    found = blame(path or entry["filename"], line, line, rev)[0]
+    found["final_line"] = entry["final_line"]
+    found["notes"] = entry["notes"]
+    return found
+
+
+def follow_merges(entry):
+    """While blame names a merge, trace the line into the parent that has it."""
+    for _ in range(MAX_HOPS):
+        if entry["sha"] == ZERO:
+            return entry
+        merge_parents = parents(entry["sha"])
+        if len(merge_parents) < 2:
+            return entry
+        short = entry["sha"][:8]
+        wanted = normalize(entry["text"])
+        best = None
+        for parent in merge_parents:
+            lines = file_lines(parent, entry["filename"]) or []
+            hits = [n for n, text in enumerate(lines, 1) if normalize(text) == wanted]
+            if hits:
+                best = (parent, min(hits, key=lambda n: abs(n - entry["orig_line"])))
+                break
+        if best is None:
+            entry["notes"].append(
+                f"written while resolving a conflict in merge {short} ({subject(entry['sha'])})"
+            )
+            return entry
+        entry["notes"].append(f"skipped merge {short} ({subject(entry['sha'])})")
+        entry = reblame_one(entry, *best)
+    return entry
+
+
+def step_back(entry, steps):
+    for _ in range(steps):
+        if entry["sha"] == ZERO:
+            entry["notes"].append("uncommitted; nothing earlier to step back to")
+            return entry
+        if not parents(entry["sha"]):
+            entry["notes"].append("root commit; nothing earlier")
+            return entry
+        # Blame's `previous` names the parent and the file's path there, which
+        # differs from the current path when the file was renamed.
+        before = entry["previous"]
+        if before is None:
+            entry["notes"].append(f"{entry['filename']} was created in {entry['sha'][:8]}")
+            return entry
+        lines = file_lines(before["sha"], before["filename"]) or [""]
+        entry["notes"].append(f"stepped back from {entry['sha'][:8]}")
+        line = min(entry["orig_line"], len(lines))
+        entry = follow_merges(reblame_one(entry, before["sha"], line, before["filename"]))
+    return entry
+
+
+def commit_info(sha):
+    fields = git("log", "-1", "--format=%H%x00%h%x00%an%x00%as%x00%s%x00%b", sha).split("\x00")
+    keys = ["sha", "short", "author", "date", "subject", "body"]
+    return dict(zip(keys, (f.strip() for f in fields)))
+
+
+def pr_lookup(sha):
+    proc = subprocess.run([GIT_PR, sha, "--json"], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise Failure(proc.stderr.strip() or "git pr failed")
+    return json.loads(proc.stdout)
+
+
+def explain(path, start, end, prev):
+    entries = [follow_merges(e) for e in blame(path, start, end)]
+    if prev:
+        entries = [step_back(e, prev) for e in entries]
+
+    groups = {}
+    for entry in entries:
+        group = groups.setdefault(entry["sha"], {"lines": [], "files": set(), "notes": []})
+        group["lines"].append(entry["final_line"])
+        group["files"].add(entry["filename"])
+        for note in entry["notes"]:
+            if note not in group["notes"]:
+                group["notes"].append(note)
+
+    results = []
+    for sha, group in groups.items():
+        result = {"lines": group["lines"], "source_files": sorted(group["files"]),
+                  "notes": group["notes"]}
+        if sha == ZERO:
+            result.update(status="uncommitted", commit=None, pr=None, issues=[])
+        else:
+            found = pr_lookup(sha)
+            result.update(status=found["status"], commit=commit_info(sha), pr=found["pr"],
+                          issues=found["issues"], landed_by=found["landed_by"],
+                          trunk=found["trunk"])
+        results.append(result)
+    return {"file": path, "start": start, "end": end, "results": results}
+
+
+def line_spans(lines):
+    spans, lines = [], sorted(lines)
+    first = last = lines[0]
+    for n in lines[1:]:
+        if n != last + 1:
+            spans.append((first, last))
+            first = n
+        last = n
+    spans.append((first, last))
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in spans)
+
+
+def excerpt(body):
+    body = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
+    paragraph = []
+    for line in body.splitlines():
+        if not line.strip():
+            if paragraph:
+                break
+            continue
+        if line.lstrip().startswith("#") and not paragraph:
+            continue
+        paragraph.append(line.rstrip())
+    if len(paragraph) > EXCERPT_LINES:
+        paragraph = paragraph[:EXCERPT_LINES] + ["…"]
+    return paragraph
+
+
+def indent(lines, prefix="    "):
+    return [prefix + line if line else "" for line in lines]
+
+
+def render(report, full):
+    out = []
+    multi = report["start"] != report["end"]
+    for result in report["results"]:
+        if out:
+            out.append("")
+        commit = result["commit"]
+        if commit is None:
+            out.append("uncommitted change")
+        else:
+            out.append(f"{commit['short']} {commit['date']} {commit['author']}  {commit['subject']}")
+        moved = [f for f in result["source_files"] if f != report["file"]]
+        if multi or moved:
+            where = f"  lines {line_spans(result['lines'])}"
+            out.append(where + (f" (from {', '.join(moved)})" if moved else ""))
+        out.extend(f"  note: {note}" for note in result["notes"])
+
+        status = result["status"]
+        if status == "pr":
+            pr = result["pr"]
+            out.append(f"  PR #{pr['number']} {pr.get('title', '')}".rstrip())
+            if pr.get("url"):
+                out.append(f"  {pr['url']}")
+            if pr.get("error"):
+                out.append(f"  (details unavailable: {pr['error']})")
+            if result["issues"]:
+                out.append(f"  issues: {', '.join(result['issues'])}")
+            body = (pr.get("body") or "").strip().splitlines() if full else excerpt(pr.get("body"))
+            if body:
+                out.append("")
+                out.extend(indent(body))
+        elif status in ("no_pr", "not_on_trunk"):
+            label = "no PR (direct push)" if status == "no_pr" else f"not on {result['trunk']} yet"
+            out.append(f"  {label}")
+            if commit["body"]:
+                out.append("")
+                out.extend(indent(commit["body"].splitlines()))
+    return "\n".join(out)
+
+
+def open_web(report):
+    seen = set()
+    for result in report["results"]:
+        if result["status"] == "pr":
+            target = ("gh", "pr", "view", str(result["pr"]["number"]), "--web")
+        elif result["commit"]:
+            target = ("gh", "browse", result["commit"]["sha"])
+        else:
+            continue
+        if target not in seen:
+            seen.add(target)
+            subprocess.run(target)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="git why", description=__doc__.split("\n\n")[0])
+    parser.add_argument("target", help="<file>:<line> or <file>:<start>-<end>")
+    parser.add_argument("--prev", nargs="?", type=int, const=1, default=0, metavar="N",
+                        help="step back N commits past the blamed one (single line only)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--full", action="store_true", help="show whole PR descriptions")
+    mode.add_argument("--json", action="store_true", help="print the report as JSON")
+    mode.add_argument("--web", action="store_true", help="open each PR, or commit, in the browser")
+    args = parser.parse_args()
+
+    try:
+        path, start, end = parse_target(args.target)
+        if args.prev and start != end:
+            raise Failure("--prev takes a single line; pick one line of the range")
+        if args.prev < 0:
+            raise Failure("--prev needs a positive count")
+        report = explain(path, start, end, args.prev)
+    except Failure as err:
+        print(f"git why: {err}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    elif args.web:
+        open_web(report)
+    else:
+        print(render(report, args.full))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -22,13 +22,15 @@ Stow packages mirror paths under `$HOME`. Editing an installed symlink edits the
 | `tmux` | `~/.config/tmux/` |
 | `nvim` | `~/.config/nvim/` |
 | `bin` | `~/.local/bin/` |
-| `nix` | `~/.config/nix/nix.conf` |
+| `nix` | `~/.config/nix/` |
 | `herdr` | `~/.config/herdr/` |
-| `rex` | `~/.config/rex/init.lua` |
-| `workmux` | `~/.config/workmux/config.yaml` |
-| `claude` | Managed files and symlinks in `~/.claude/` |
-| `pi` | `~/.pi/agent/settings.json`, `~/.pi/agent/AGENTS.md`, and `~/.pi/agent/extensions/command-aliases.ts` |
+| `rex` | `~/.config/rex/` |
+| `workmux` | `~/.config/workmux/` |
+| `claude` | `~/.claude/` and `~/.claude/skills/` |
+| `pi` | `~/.pi/agent/` |
 | `agents` | `~/.agents/skills/` |
+
+`scripts/install.sh` creates each destination as a real directory before stowing, so Stow links individual files and leaves room for machine-local files beside them. Anything in a destination that is not a symlink into the repo is machine-local and does not belong here. Machines installed before that change may still have whole-directory links, such as `~/.config/nvim`, into the repo.
 
 New files may need `stow --restow <pkg>` from `~/dotfiles` to appear in `$HOME`. Files added inside an already symlinked directory appear immediately. A new skill directory needs `stow --restow agents claude`, because each skill is linked individually. Check the existing links before restowing.
 
