@@ -287,6 +287,11 @@ def main():
 
     try:
         path, start, end = parse_target(args.target)
+        # Blame reports root-relative paths, which later blames and shows reuse,
+        # so work from the root with a root-relative target.
+        prefix = git("rev-parse", "--show-prefix").strip()
+        path = os.path.normpath(os.path.join(prefix, path))
+        os.chdir(git("rev-parse", "--show-toplevel").strip())
         if args.prev and start != end:
             raise Failure("--prev takes a single line; pick one line of the range")
         if args.prev < 0:
