@@ -43,6 +43,7 @@
       sqlc
       stow
       tailscale
+      tree
       tree-sitter
       typescript-language-server
       uv
