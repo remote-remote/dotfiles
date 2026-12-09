@@ -278,3 +278,5 @@ hms
 ```
 
 `hms` is an alias defined in `zsh.nix` for `home-manager switch --impure --flake ~/dotfiles/nix#default`.
+
+It works
