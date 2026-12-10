@@ -1,6 +1,7 @@
 return {
   {
-    "sindrets/diffview.nvim",
+    "dlyongemallo/diffview-plus.nvim",
+    commit = "8d2a7b28a38e91fea163e27da7dc2fd885e708ff",
     config = function()
       require("diffview").setup()
 
