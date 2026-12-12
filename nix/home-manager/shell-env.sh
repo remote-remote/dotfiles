@@ -34,3 +34,7 @@ unset _nvm
 
 # npm globals that must survive `nvm use` (see step 6 of scripts/install.sh).
 export PATH="$HOME/.local/share/npm-global/bin:$PATH"
+
+# The user-level tailscaled that `tailscaled-start` (zsh.nix) runs listens here.
+# The tailscale CLI and `board remote` read it; the CLI needs it as --socket.
+export TAILSCALE_SOCKET="$HOME/.local/share/tailscale/tailscaled.sock"
