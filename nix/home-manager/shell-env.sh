@@ -38,3 +38,8 @@ export PATH="$HOME/.local/share/npm-global/bin:$PATH"
 # The user-level tailscaled that `tailscaled-start` (zsh.nix) runs listens here.
 # The tailscale CLI and `board remote` read it; the CLI needs it as --socket.
 export TAILSCALE_SOCKET="$HOME/.local/share/tailscale/tailscaled.sock"
+
+# chrome-devtools-axi bridges, and the headless Chrome each one launches, run
+# until `stop` by default, so every finished agent session leaves one behind.
+# A bridge with this set exits after 30 idle minutes; the next command restarts it.
+export CHROME_DEVTOOLS_AXI_IDLE_TIMEOUT_MS=1800000
