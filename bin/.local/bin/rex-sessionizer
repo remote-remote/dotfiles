@@ -1,0 +1,118 @@
+#!/usr/bin/env zsh
+
+# Pick a directory and show or build its standard Rex session, the same
+# layout herdr-sessionizer builds:
+#
+#   tab "edit"    nvim at the selected root
+#   tab "run"     a scratch shell above the project's server
+#   tab "agents"  a few bare shells (default 3); no agents are started
+#
+# With no directory, hand off to rex-picker.
+#
+# Reuse requires both a matching basename label and a pane inside the root.
+# `project-server` beside this script detects the server command.
+# `--server CMD` overrides detection; `--server ''` leaves a plain prompt.
+#
+# Showing the session needs a Rex app: REX_PICKER_CLIENT, REX_CLIENT, or
+# exactly one app connected. --no-focus builds it without showing it.
+#
+# usage: rex-sessionizer [dir] [--agents N] [--server CMD] [--no-focus]
+
+set -euo pipefail
+
+HERE=${0:a:h}
+DIR=""
+AGENTS=3
+SERVER=""
+SERVER_SET=0
+FOCUS=1
+
+while (( $# )); do
+  case $1 in
+    --agents)   AGENTS=${2:?--agents needs a count}; shift 2 ;;
+    --server)   SERVER=${2?--server needs a command}; SERVER_SET=1; shift 2 ;;
+    --no-focus) FOCUS=0; shift ;;
+    -h|--help)  awk 'NR == 1 { next }
+                      /^$/ && !seen { next }
+                      /^#/ { seen = 1; sub(/^# ?/, ""); print; next }
+                      { exit }' "$0"
+                exit 0 ;;
+    -*)         print -u2 "rex-sessionizer: unknown option $1"; exit 2 ;;
+    *)          [[ -z $DIR ]] || { print -u2 "rex-sessionizer: unexpected argument $1"; exit 2 }
+                DIR=$1; shift ;;
+  esac
+done
+
+[[ $AGENTS == <-> && $AGENTS -ge 1 ]] || { print -u2 "rex-sessionizer: --agents needs a positive integer"; exit 2 }
+
+[[ -n $DIR ]] || exec "$HERE/rex-picker"
+
+ROOT=${DIR:A}
+[[ -d $ROOT ]] || { print -u2 "rex-sessionizer: not a directory: $ROOT"; exit 1 }
+LABEL=${ROOT:t}
+
+existing_session() {
+  "$HERE/rex-snapshot" | python3 -c '
+import json, os, sys
+root, label = sys.argv[1], sys.argv[2]
+def inside(cwd):
+    return cwd == root or cwd.startswith(root.rstrip(os.sep) + os.sep)
+for s in json.load(sys.stdin):
+    if s["label"] == label and any(inside(b["cwd"]) for w in s["windows"] for b in w["blocks"]):
+        print(s["session_id"])
+        break
+' "$ROOT" "$LABEL"
+}
+
+# Typed at the shell's prompt, so the command runs in the project's direnv/nvm
+# environment and the shell survives when it exits.
+run_in() {
+  rex send -s "$SESSION" -b "$1" "$2" && rex send-key -s "$SESSION" -b "$1" enter
+}
+
+split_from() {
+  rex split -s "$SESSION" -b "$1" --split "$2" -c "$ROOT" --focus=false --json | jq -er '.block_ids[0]'
+}
+
+new_tab() {
+  rex window new -s "$SESSION" "$1" -c "$ROOT" --focus=false --json
+}
+
+SESSION=$(existing_session)
+if [[ -n $SESSION ]]; then
+  (( FOCUS )) && rex ${REX_PICKER_CLIENT:+-C "$REX_PICKER_CLIENT"} do session.select session_id="$SESSION" >/dev/null
+  print "rex-sessionizer: $LABEL already open at $SESSION"
+  exit 0
+fi
+
+(( SERVER_SET )) || SERVER=$("$HERE/project-server" "$ROOT")
+
+CREATED=$(rex new "$LABEL" -c "$ROOT" --window edit --json)
+SESSION=$(jq -er '.session_id' <<<"$CREATED")
+EDIT_TAB=$(jq -er '.initial_windows[0].window_id' <<<"$CREATED")
+EDIT_PANE=$(jq -er '.initial_windows[0].block_ids[0]' <<<"$CREATED")
+run_in "$EDIT_PANE" nvim
+
+RUN_SHELL=$(new_tab run | jq -er '.block_ids[0]')
+RUN_SERVER=$(split_from "$RUN_SHELL" below)
+# Keep the run tab's focused pane at a scratch prompt; the server takes the split.
+[[ -n $SERVER ]] && run_in "$RUN_SERVER" "$SERVER"
+
+AGENT_PANE=$(new_tab agents | jq -er '.block_ids[0]')
+# Split right, then stack down that column rather than making thin columns.
+if (( AGENTS >= 2 )); then
+  AGENT_PANE=$(split_from "$AGENT_PANE" right)
+  for (( i = 3; i <= AGENTS; i++ )); do
+    AGENT_PANE=$(split_from "$AGENT_PANE" below)
+  done
+fi
+
+(( FOCUS )) && rex ${REX_PICKER_CLIENT:+-C "$REX_PICKER_CLIENT"} do session.select session_id="$SESSION" window_id="$EDIT_TAB" >/dev/null
+
+if [[ -n $SERVER ]]; then
+  print "rex-sessionizer: $LABEL -> $SESSION  server: $SERVER"
+elif (( SERVER_SET )); then
+  print "rex-sessionizer: $LABEL -> $SESSION  server: skipped"
+else
+  print "rex-sessionizer: $LABEL -> $SESSION  server: none detected"
+fi

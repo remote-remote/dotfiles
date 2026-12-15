@@ -32,6 +32,7 @@ class SessionizerTests(unittest.TestCase):
         self.set_snapshot([], [])
         self.script = self.bin / "herdr-sessionizer"
         shutil.copy2(REPO / "bin/.local/bin/herdr-sessionizer", self.script)
+        shutil.copy2(REPO / "bin/.local/bin/project-server", self.bin / "project-server")
         # The picker resolves sessionizer-dirs beside itself, and that script
         # reads sessionizer.conf beside itself in turn.
         shutil.copy2(REPO / "bin/.local/bin/sessionizer-dirs", self.bin / "sessionizer-dirs")

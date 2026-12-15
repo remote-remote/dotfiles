@@ -12,8 +12,7 @@
 # The selected directory is the root, even inside a repo or outside git entirely.
 # Reuse requires both a matching basename label and a live pane inside that root.
 #
-# Server detection uses project files, not `command -v`: the pane's shell enters
-# the project's direnv/nvm environment; this script's shell does not.
+# `project-server` beside this script detects the server command.
 # `--server CMD` overrides detection; `--server ''` leaves a plain prompt.
 #
 # usage: herdr-sessionizer [dir] [--agents N] [--server CMD] [--no-focus]
@@ -86,67 +85,6 @@ split_from() {
   herdr pane split --pane "$pane" --direction "$direction" --cwd "$ROOT" --no-focus | jget result pane pane_id
 }
 
-# First hit wins. Ordered hand-written entry point, then language conventions.
-detect_server() {
-  local root=$1 target justfile
-
-  [[ -x $root/bin/dev ]] && { print 'bin/dev'; return }
-
-  for justfile in $root/justfile $root/Justfile; do
-    [[ -f $justfile ]] || continue
-    for target in dev server start; do
-      grep -qE "^${target}( [^:]*)?:" "$justfile" && { print "just $target"; return }
-    done
-  done
-
-  if [[ -f $root/Makefile ]]; then
-    for target in dev server run; do
-      grep -qE "^${target}:" "$root/Makefile" && { print "make $target"; return }
-    done
-  fi
-
-  if [[ -f $root/package.json ]]; then
-    local script pm="npm run"
-    script=$(python3 -c '
-import json, sys
-try:
-    scripts = json.load(open(sys.argv[1])).get("scripts", {})
-except Exception:
-    scripts = {}
-print(next((n for n in ("dev", "start", "serve") if n in scripts), ""))
-' "$root/package.json")
-    if [[ -n $script ]]; then
-      [[ -f $root/yarn.lock ]] && pm="yarn"
-      [[ -f $root/pnpm-lock.yaml ]] && pm="pnpm"
-      [[ -f $root/bun.lock || -f $root/bun.lockb ]] && pm="bun run"
-      print "$pm $script"
-      return
-    fi
-  fi
-
-  if [[ -f $root/mix.exs ]]; then
-    grep -q ':phoenix' "$root/mix.exs" && { print 'mix phx.server'; return }
-    print 'iex -S mix'
-    return
-  fi
-
-  [[ -f $root/manage.py ]] && { print 'python manage.py runserver'; return }
-
-  if [[ -d $root/content ]]; then
-    for target in hugo.toml hugo.yaml config.toml config.yaml; do
-      [[ -f $root/$target ]] && { print 'hugo server -D'; return }
-    done
-  fi
-
-  if [[ -f $root/go.mod ]]; then
-    [[ -f $root/main.go ]] && { print 'go run .'; return }
-    local mains=($root/cmd/*/main.go(N))
-    (( $#mains == 1 )) && { print "go run ./cmd/${${mains[1]:h}:t}"; return }
-  fi
-
-  print ''
-}
-
 WORKSPACE=$(existing_workspace)
 if [[ -n $WORKSPACE ]]; then
   (( FOCUS )) && herdr workspace focus "$WORKSPACE" >/dev/null
@@ -154,7 +92,7 @@ if [[ -n $WORKSPACE ]]; then
   exit 0
 fi
 
-(( SERVER_SET )) || SERVER=$(detect_server "$ROOT")
+(( SERVER_SET )) || SERVER=$("${0:a:h}/project-server" "$ROOT")
 
 # Build unfocused, with explicit cwds: stock splits follow the UI-focused pane.
 CREATED=$(herdr workspace create --cwd "$ROOT" --label "$LABEL" --no-focus)

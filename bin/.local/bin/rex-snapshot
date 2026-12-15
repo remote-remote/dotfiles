@@ -1,0 +1,96 @@
+#!/usr/bin/env zsh
+
+# Print every Rex session as JSON in one server round trip, for rex-picker,
+# rex-activity and rex-sessionizer:
+#
+#   [{session_id, label, active_window_id,
+#     windows: [{window_id, label, focused_block_id,
+#                blocks: [{block_id, label, layer, cwd, status, app, message,
+#                          updated_at, records}]}]}]
+#
+# records are the OSC 7501 program status records Rex keeps for the block,
+# such as Claude Code reporting working, blocked or done. status, app,
+# message and updated_at summarize them, and are empty for a plain shell.
+#
+# usage: rex-snapshot
+
+set -euo pipefail
+
+rex do - <<'LUA'
+local function decode_pwd(url)
+  if url == nil or url == "" then return "" end
+  return (url:gsub("^file://[^/]*", ""):gsub("%%(%x%x)", function(h)
+    return string.char(tonumber(h, 16))
+  end))
+end
+
+-- A block's status is its program's own record, the one without an id. The
+-- records with ids are that program's background tasks. A block with only
+-- task records takes the most urgent one.
+local URGENCY = { blocked = 5, error = 4, done = 3, working = 2, idle = 1 }
+
+local function summarize(records)
+  local best
+  for _, r in ipairs(records) do
+    if r.id == nil then return r end
+    if best == nil or (URGENCY[r.state] or 0) > (URGENCY[best.state] or 0) then best = r end
+  end
+  return best
+end
+
+local list, err = rex.call("session.list")
+if list == nil then error(err, 0) end
+
+local out = {}
+for _, s in ipairs(list.sessions) do
+  -- A script is its own client, so it may need to attach before it can read
+  -- a session's view; its attachments end with the script.
+  local view = rex.call("session.view", { session_id = s.session_id })
+  if view == nil then
+    rex.call("session.attach", { session_id = s.session_id })
+    view = rex.call("session.view", { session_id = s.session_id })
+  end
+  local windows = {}
+  for _, w in ipairs(view and view.windows or {}) do
+    local blocks = {}
+    for _, layer in ipairs(w.layers) do
+      for _, b in ipairs(layer.blocks) do
+        local function method(name)
+          return rex.call("block.method", {
+            session_id = s.session_id, block_id = b.block_id, method = name, args = {},
+          })
+        end
+        local status = method("program_status")
+        local pwd = method("pwd")
+        local records = {}
+        for _, r in ipairs(status and status.records or {}) do records[#records + 1] = r end
+        local main = summarize(records)
+        blocks[#blocks + 1] = {
+          block_id = b.block_id,
+          label = b.label,
+          layer = layer.kind,
+          cwd = decode_pwd(pwd and pwd.pwd),
+          status = main and main.state or "",
+          app = main and (main.effective_app or main.app) or "",
+          message = main and (main.title or main.msg) or "",
+          updated_at = main and main.updated_at or "",
+          records = records,
+        }
+      end
+    end
+    windows[#windows + 1] = {
+      window_id = w.window_id,
+      label = w.label,
+      focused_block_id = w.focused_block_id,
+      blocks = blocks,
+    }
+  end
+  out[#out + 1] = {
+    session_id = s.session_id,
+    label = s.label,
+    active_window_id = view and view.active_window_id,
+    windows = windows,
+  }
+end
+return out
+LUA

@@ -1,0 +1,73 @@
+#!/usr/bin/env zsh
+
+# Print the command that starts DIR's dev server, or nothing when no project
+# file names one. Sessionizers type it into a shell pane, so it runs in the
+# pane's direnv/nvm environment; detection reads project files rather than
+# checking `command -v`, because this script's shell lacks that environment.
+#
+# usage: project-server DIR
+
+set -euo pipefail
+
+# First hit wins. Ordered hand-written entry point, then language conventions.
+detect_server() {
+  local root=$1 target justfile
+
+  [[ -x $root/bin/dev ]] && { print 'bin/dev'; return }
+
+  for justfile in $root/justfile $root/Justfile; do
+    [[ -f $justfile ]] || continue
+    for target in dev server start; do
+      grep -qE "^${target}( [^:]*)?:" "$justfile" && { print "just $target"; return }
+    done
+  done
+
+  if [[ -f $root/Makefile ]]; then
+    for target in dev server run; do
+      grep -qE "^${target}:" "$root/Makefile" && { print "make $target"; return }
+    done
+  fi
+
+  if [[ -f $root/package.json ]]; then
+    local script pm="npm run"
+    script=$(python3 -c '
+import json, sys
+try:
+    scripts = json.load(open(sys.argv[1])).get("scripts", {})
+except Exception:
+    scripts = {}
+print(next((n for n in ("dev", "start", "serve") if n in scripts), ""))
+' "$root/package.json")
+    if [[ -n $script ]]; then
+      [[ -f $root/yarn.lock ]] && pm="yarn"
+      [[ -f $root/pnpm-lock.yaml ]] && pm="pnpm"
+      [[ -f $root/bun.lock || -f $root/bun.lockb ]] && pm="bun run"
+      print "$pm $script"
+      return
+    fi
+  fi
+
+  if [[ -f $root/mix.exs ]]; then
+    grep -q ':phoenix' "$root/mix.exs" && { print 'mix phx.server'; return }
+    print 'iex -S mix'
+    return
+  fi
+
+  [[ -f $root/manage.py ]] && { print 'python manage.py runserver'; return }
+
+  if [[ -d $root/content ]]; then
+    for target in hugo.toml hugo.yaml config.toml config.yaml; do
+      [[ -f $root/$target ]] && { print 'hugo server -D'; return }
+    done
+  fi
+
+  if [[ -f $root/go.mod ]]; then
+    [[ -f $root/main.go ]] && { print 'go run .'; return }
+    local mains=($root/cmd/*/main.go(N))
+    (( $#mains == 1 )) && { print "go run ./cmd/${${mains[1]:h}:t}"; return }
+  fi
+
+  print ''
+}
+
+detect_server "${1:?usage: project-server DIR}"

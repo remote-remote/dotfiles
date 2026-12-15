@@ -41,7 +41,7 @@ rex.bind("ctrl+alt+k", "session.previous")
 rex.bind("ctrl+alt+j", "session.next")
 rex.bind("ctrl+a>c", "client.tab.new")
 rex.bind("ctrl+a>z", "pane.zoom")
-rex.bind("ctrl+a>b", "client.sidebar.toggle")
+rex.bind("ctrl+a>shift+b", "client.sidebar.toggle")
 
 -- ctrl+hjkl as in tmux.conf:62-65 and herdr-nav: vim gets the key (navigate.nvim
 -- handles it), otherwise focus the neighbouring pane, or AeroSpace at the edge.
@@ -91,104 +91,8 @@ rex.bind("ctrl+j", "pane_nav", { direction = "down" })
 rex.bind("ctrl+k", "pane_nav", { direction = "up" })
 rex.bind("ctrl+l", "pane_nav", { direction = "right" })
 
--- Session picker, as tmux-picker / herdr-picker: live sessions first, then the
--- directories sessionizer-dirs offers. A directory whose basename (dots as
--- underscores, as tmux-picker names sessions) matches a live session's label is
--- shown only as that session. Picking a directory creates its session.
-local function session_name(dir)
-  return (dir:gsub("/+$", ""):match("[^/]+$") or dir):gsub("%.", "_")
-end
 
-local function tilde(path)
-  local home = os.getenv("HOME")
-  if path:sub(1, #home) == home then return "~" .. path:sub(#home + 1) end
-  return path
-end
-
--- The sidebar's dot, for the picker: true if any pane in the session has a
--- program (such as Claude Code) reporting itself blocked on the user via OSC 7501.
--- Reading another session's blocks needs this connection attached to it. The
--- connection is the app's own, which stays attached to sessions it has shown, so
--- detach only from a session this function attached; detaching one the app holds
--- breaks switching back to it ("stream is not attached to session").
-local function session_waiting(session_id)
-  local attached = false
-  local list = rex.call("session.list_blocks", { session_id = session_id })
-  if list == nil then
-    rex.call("session.attach", { session_id = session_id })
-    attached = true
-    list = rex.call("session.list_blocks", { session_id = session_id })
-  end
-  local waiting = false
-  for _, b in ipairs(list and list.blocks or {}) do
-    local st = rex.call("block.method", {
-      session_id = session_id, block_id = b.block_id, method = "program_status", args = {},
-    })
-    for _, r in ipairs(st and st.records or {}) do
-      if r.state == "blocked" then waiting = true end
-    end
-  end
-  if attached then rex.call("session.detach", { session_id = session_id }) end
-  return waiting
-end
-
-rex.action{
-  name = "session_picker",
-  title = "Pick Session or Project…",
-  run = function(ctx)
-    local list, err = rex.call("session.list")
-    if list == nil then error(err, 0) end
-
-    local items, live = {}, {}
-    for _, s in ipairs(list.sessions) do
-      live[s.label] = true
-      local current = s.session_id == ctx.session_id
-      local detail = current and "current" or nil
-      if session_waiting(s.session_id) then
-        detail = detail and ("● " .. detail) or "●"
-      end
-      items[#items + 1] = {
-        id = "s:" .. s.session_id,
-        title = s.label,
-        icon = "terminal",
-        detail = detail,
-      }
-    end
-
-    local dirs = rex.exec({ os.getenv("HOME") .. "/.local/bin/sessionizer-dirs" }, { timeout = 10 })
-    if dirs and dirs.ok then
-      for dir in dirs.stdout:gmatch("[^\n]+") do
-        local name = session_name(dir)
-        if not live[name] then
-          items[#items + 1] = { id = "d:" .. dir, title = name, subtitle = tilde(dir), icon = "folder" }
-        end
-      end
-    else
-      rex.log("warn", "session_picker: sessionizer-dirs failed: " .. tostring(dirs and dirs.stderr or err))
-    end
-
-    local pick = rex.ui.pick{ title = "Sessions", placeholder = "Filter sessions and projects", items = items }
-    if pick == nil then return end
-
-    local session_id = pick:match("^s:(.*)")
-    if session_id == nil then
-      local dir = pick:sub(3)
-      local created, cerr = rex.call("session.create", {
-        label = session_name(dir),
-        initial_windows = { {
-          layout = rex.layout.block{ flavor = "com.superlogical.terminal.shell", options = { cwd = dir } },
-        } },
-      })
-      if created == nil then error(cerr, 0) end
-      session_id = created.session_id
-    end
-    rex.client.queue("session.select", { session_id = session_id })
-  end,
-}
-rex.bind("ctrl+a>f", "session_picker")
-
--- LazyGit in an 80% popup, as tmux.conf's `bind g` and herdr's prefix+g. The
--- floating layer closes itself when lazygit exits.
+-- LazyGit in a popup, as tmux.conf's `bind g` and herdr's prefix+g.
 local function pane_dir(block_id)
   local pwd = rex.block.call("com.superlogical.terminal", "pwd", { block_id = block_id })
   local url = pwd and pwd.pwd
@@ -217,35 +121,71 @@ local function nvm_default_bin()
   return bin
 end
 
+-- An 80% floating pane running command. The layer closes itself when the
+-- command exits.
+local function popup(ctx, label, command, options)
+  options = options or {}
+  local _, err = rex.call("session.new_layer", {
+    session_id = ctx.session_id,
+    bounds = { 0.1, 0.1, 0.8, 0.8 },
+    focus = true,
+    layout = rex.layout.block{
+      flavor = "com.superlogical.terminal.shell",
+      label = label,
+      -- The tools popups run are on the PATH that ~/.zshrc sets, but an
+      -- interactive shell spends ~1.5 s in nvm and compinit. A login shell
+      -- (~20 ms) still sets EDITOR, and path_prepend supplies those dirs.
+      options = {
+        cwd = options.cwd or pane_dir(ctx.block_id),
+        command = command,
+        env = options.env,
+        path_prepend = {
+          os.getenv("HOME") .. "/.local/bin",
+          os.getenv("HOME") .. "/.nix-profile/bin",
+          "/nix/var/nix/profiles/default/bin",
+          nvm_default_bin(),
+        },
+      },
+    },
+  })
+  if err then error(err, 0) end
+end
+
 rex.action{
   name = "lazygit_popup",
   title = "LazyGit",
-  run = function(ctx)
-    local _, err = rex.call("session.new_layer", {
-      session_id = ctx.session_id,
-      bounds = { 0.1, 0.1, 0.8, 0.8 },
-      focus = true,
-      layout = rex.layout.block{
-        flavor = "com.superlogical.terminal.shell",
-        label = "lazygit",
-        -- lazygit, nvim and node are on the PATH that ~/.zshrc sets, but an
-        -- interactive shell spends ~1.5 s in nvm and compinit. A login shell
-        -- (~20 ms) still sets EDITOR, and path_prepend supplies those dirs.
-        options = {
-          cwd = pane_dir(ctx.block_id),
-          command = { "lazygit" },
-          path_prepend = {
-            os.getenv("HOME") .. "/.nix-profile/bin",
-            "/nix/var/nix/profiles/default/bin",
-            nvm_default_bin(),
-          },
-        },
-      },
-    })
-    if err then error(err, 0) end
-  end,
+  run = function(ctx) popup(ctx, "lazygit", { "lazygit" }) end,
 }
 rex.bind("ctrl+a>g", "lazygit_popup")
+
+-- fzf pickers from ~/.local/bin, as herdr-picker and tmux-picker.
+-- REX_PICKER_CLIENT lets their `session.select` reach the app that opened them.
+-- REX_CLIENT would do that too, but every rex call in the script would then
+-- target that client.
+local function picker_env(ctx)
+  return { REX_PICKER_CLIENT = ctx.client_id, REX_PICKER_SESSION = ctx.session_id }
+end
+
+-- Live sessions, then the directories sessionizer-dirs offers. Picking a
+-- directory builds its session with rex-sessionizer.
+rex.action{
+  name = "session_picker",
+  title = "Pick Session or Project…",
+  run = function(ctx)
+    popup(ctx, "sessions", { "rex-picker" }, { cwd = os.getenv("HOME"), env = picker_env(ctx) })
+  end,
+}
+rex.bind("ctrl+a>f", "session_picker")
+
+-- The sidebar's activity view as a popup, so the sidebar can keep its tabs.
+rex.action{
+  name = "activity_popup",
+  title = "Agent Activity…",
+  run = function(ctx)
+    popup(ctx, "activity", { "rex-activity" }, { cwd = os.getenv("HOME"), env = picker_env(ctx) })
+  end,
+}
+rex.bind("ctrl+a>b", "activity_popup")
 
 -- Fonts and themes are Rex app settings, not init.lua settings. Run this from
 -- the command palette to match kitty (kitty.conf font, kitty-themes vague.conf).
